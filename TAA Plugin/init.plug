@@ -1,0 +1,152 @@
+<category name="Temporal Anti-Aliasing" color="#de3900">
+    <block type="enable_taa"></block>
+</category>
+
+<script>
+    function code() {
+      return `
+
+        (function() {
+          const { HalfFloatType, WebGLRenderTarget, SSAARenderPass } = v3d;
+          if (!SSAARenderPass) { console.warn('SSAARenderPass missing'); return; }
+
+          class TAARenderPass extends SSAARenderPass {
+            constructor(scene, camera, clearColor, clearAlpha) {
+              super(scene, camera, clearColor, clearAlpha);
+              this.sampleLevel = 0;
+              this.accumulate = false;
+              this.accumulateIndex = -1;
+              this.sampleRenderTarget = null;
+              this.accumRenderTarget = null;
+              this.compositeUniforms = {
+                tBase: { value: null },
+                tAccum: { value: null },
+                weight: { value: 0 }
+              };
+              this.compositeMaterial = new v3d.ShaderMaterial({
+                uniforms: this.compositeUniforms,
+                vertexShader: [
+                  'varying vec2 vUv;',
+                  'void main() {',
+                  '  vUv = uv;',
+                  '  gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );',
+                  '}'
+                ].join('\\n'),
+                fragmentShader: [
+                  'uniform sampler2D tBase;',
+                  'uniform sampler2D tAccum;',
+                  'uniform float weight;',
+                  'varying vec2 vUv;',
+                  'void main() {',
+                  '  vec4 baseC = texture2D( tBase, vUv );',
+                  '  vec4 accumC = texture2D( tAccum, vUv );',
+                  '  float w = clamp(weight, 0.0, 1.0);',
+                  '  vec3 accumAvg = (w > 1e-6) ? (accumC.rgb / w) : baseC.rgb;',
+                  '  vec3 color = mix( baseC.rgb, accumAvg, w );',
+                  '  gl_FragColor = vec4( color, 1.0 );',
+                  '}'
+                ].join('\\n'),
+                depthTest: false,
+                depthWrite: false,
+                transparent: false
+              });
+              this.compositeMaterial.toneMapped = false;
+              this._prevFSQMaterial = null;
+            }
+            render(renderer, writeBuffer, readBuffer, deltaTime) {
+              if (this.accumulate === false) {
+                super.render(renderer, writeBuffer, readBuffer, deltaTime);
+                this.accumulateIndex = -1;
+                return;
+              }
+              const jitterOffsets = _JitterVectors[5];
+              if (this.sampleRenderTarget === null) {
+                this.sampleRenderTarget = new WebGLRenderTarget(
+                  readBuffer.width,
+                  readBuffer.height,
+                  { type: writeBuffer.texture.type, encoding: writeBuffer.texture.encoding }
+                );
+                this.sampleRenderTarget.texture.name = 'TAARenderPass.sample';
+              }
+              if (this.accumRenderTarget === null) {
+                this.accumRenderTarget = new WebGLRenderTarget(
+                  readBuffer.width,
+                  readBuffer.height,
+                  { type: writeBuffer.texture.type, encoding: writeBuffer.texture.encoding }
+                );
+                this.accumRenderTarget.texture.name = 'TAARenderPass.hold';
+              }
+              if (this.accumulateIndex === -1) {
+                super.render(renderer, this.accumRenderTarget, readBuffer, deltaTime);
+                this.accumulateIndex = 0;
+              }
+              const autoClear = renderer.autoClear;
+              renderer.autoClear = false;
+              const oldClearColor = new v3d.Color();
+              renderer.getClearColor(oldClearColor);
+              const oldClearAlpha = renderer.getClearAlpha();
+              const sampleWeight = 1.0 / (jitterOffsets.length);
+              if (this.accumulateIndex >= 0 && this.accumulateIndex < jitterOffsets.length) {
+                this.copyUniformsAccum['opacity'].value = sampleWeight;
+                this.copyUniformsAccum['tDiffuse'].value = writeBuffer.texture;
+                const numSamplesPerFrame = Math.pow(2, this.sampleLevel);
+                for (let i = 0; i < numSamplesPerFrame; i++) {
+                  const j = this.accumulateIndex;
+                  const jitterOffset = jitterOffsets[j];
+                  if (this.camera.setViewOffset) {
+                    this.camera.setViewOffset(
+                      readBuffer.width, readBuffer.height,
+                      jitterOffset[0] * 0.0625, jitterOffset[1] * 0.0625,
+                      readBuffer.width, readBuffer.height
+                    );
+                  }
+                  renderer.setRenderTarget(writeBuffer);
+                  renderer.setClearColor(this.clearColor, this.clearAlpha);
+                  renderer.clear();
+                  renderer.render(this.scene, this.camera);
+                  renderer.setRenderTarget(this.sampleRenderTarget);
+                  if (this.accumulateIndex === 0) {
+                    renderer.setClearColor(0x000000, 0.0);
+                    renderer.clear();
+                  }
+                  this.fsQuadAccum.render(renderer);
+                  this.accumulateIndex++;
+                  if (this.accumulateIndex >= jitterOffsets.length) break;
+                }
+                if (this.camera.clearViewOffset) this.camera.clearViewOffset();
+              }
+              const accumulationWeight = this.accumulateIndex * sampleWeight;
+              this.compositeUniforms.tBase.value = this.accumRenderTarget.texture;
+              this.compositeUniforms.tAccum.value = this.sampleRenderTarget.texture;
+              this.compositeUniforms.weight.value = accumulationWeight;
+              renderer.setRenderTarget(writeBuffer);
+              this._prevFSQMaterial = this.fsQuadFinal.material;
+              this.fsQuadFinal.material = this.compositeMaterial;
+              this.fsQuadFinal.render(renderer);
+              this.fsQuadFinal.material = this._prevFSQMaterial;
+              renderer.autoClear = autoClear;
+              renderer.setClearColor(oldClearColor, oldClearAlpha);
+            }
+            dispose() {
+              super.dispose();
+              if (this.accumRenderTarget) this.accumRenderTarget.dispose();
+            }
+          }
+
+          const _JitterVectors = [
+            [[0,0]],
+            [[4,4],[-4,-4]],
+            [[-2,-6],[6,-2],[-6,2],[2,6]],
+            [[1,-3],[-1,3],[5,1],[-3,-5],[-5,5],[-7,-1],[3,7],[7,-7]],
+            [[1,1],[-1,-3],[-3,2],[4,-1],[-5,-2],[2,5],[5,3],[3,-5],[-2,6],[0,-7],[-4,-6],[-6,4],[-8,0],[7,-4],[6,7],[-7,-8]],
+            [[-4,-7],[-7,-5],[-3,-5],[-5,-4],[-1,-4],[-2,-2],[-6,-1],[-4,0],[-7,1],[-1,2],[-6,3],[-3,3],[-7,6],[-3,6],[-5,7],[-1,7],[5,-7],[1,-6],[6,-5],[4,-4],[2,-3],[7,-2],[1,-1],[4,-1],[2,1],[6,2],[0,4],[4,4],[2,5],[7,5],[5,6],[3,7]]
+          ];
+
+          v3d.TAARenderPass = TAARenderPass;
+        })();
+
+      `;
+    }
+</script>
+
+

@@ -1,0 +1,170 @@
+<template color="#5c145b" inline="true" prev="true" next="true" help="https://www.soft8soft.com/docs/manual/en/puzzles/Plugins.html#block_file_format" tooltip="Enable TAA post-processing with options for accumulation and samples per frame. Enable HDR rendering if you see banding and brigthness effects from accumulation.">
+    <dummy>
+        <label>Enable TAA</label>
+    </dummy>
+    <dummy>
+        <label>accumulate</label>
+        <checkbox name="ACCUMULATE">true</checkbox>
+    </dummy>
+    <dummy>
+        <label>pause while animated</label>
+        <checkbox name="PAUSE_ON_ANIM">true</checkbox>
+    </dummy>
+    <dummy>
+        <label>pause on material changes</label>
+        <checkbox name="PAUSE_ON_MATERIAL">true</checkbox>
+    </dummy>
+    <dummy>
+        <label>samples (level)</label>
+        <number name="SAMPLES">2</number>
+    </dummy>
+</template>
+
+<script>
+function code(block) {
+    return `(function() {
+  const accumulate = /*v*/ (${block.getFieldValue('ACCUMULATE') === 'TRUE' || block.getFieldValue('ACCUMULATE') === true ? 'true' : 'false'}) /*v*/;
+  const pauseOnAnim = /*v*/ (${block.getFieldValue('PAUSE_ON_ANIM') === 'TRUE' || block.getFieldValue('PAUSE_ON_ANIM') === true ? 'true' : 'false'}) /*v*/;
+  const pauseOnMaterial = /*v*/ (${block.getFieldValue('PAUSE_ON_MATERIAL') === 'TRUE' || block.getFieldValue('PAUSE_ON_MATERIAL') === true ? 'true' : 'false'}) /*v*/;
+  const sampleLevel = /*v*/ (function(){ var n = Number('${block.getFieldValue('SAMPLES') || ''}'); return isNaN(n) ? 2 : n; })() /*v*/;
+
+  const composer = app.postprocessing && app.postprocessing.composer;
+  if (!composer || !v3d.TAARenderPass) {
+    console.warn('TAA not available: missing composer or TAARenderPass.');
+    return;
+  }
+
+  const taa = new v3d.TAARenderPass(app.scene, app.camera);
+  taa.accumulate = accumulate;
+  taa.sampleLevel = sampleLevel;
+
+  // place immediately after the base RenderPass if present, otherwise before ToneMap
+  const renderPass = app.postprocessing && app.postprocessing.renderPass;
+  if (renderPass) {
+    console.log('placing it after base render pass');
+    const rpIndex = composer.passes.indexOf(renderPass);
+    composer.passes.splice(Math.max(0, rpIndex + 1), 0, taa);
+  } else {
+    let insertIndex = composer.passes.indexOf(app.postprocessing.toneMapPass);
+    if (composer.passes[composer.passes.length - 1] instanceof v3d.FXAAPass) insertIndex--;
+    composer.insertPass(taa, insertIndex >= 0 ? insertIndex : composer.passes.length);
+  }
+
+  if (app.postprocessing.fxaaPass) {
+    const i = composer.passes.indexOf(app.postprocessing.fxaaPass);
+    if (i >= 0) composer.passes.splice(i, 1);
+  }
+
+  app.__taaPass = taa;
+
+  let moving = false;
+  let moveTimer = null;
+  const lastPos = new v3d.Vector3();
+  const lastQuat = new v3d.Quaternion();
+  let lastFov = null;
+
+  function beginMove() {
+    if (moving) return;
+    moving = true;
+    taa.accumulate = false;
+    taa.accumulateIndex = -1;
+  }
+
+  function endMoveSoon() {
+    clearTimeout(moveTimer);
+    moveTimer = setTimeout(() => {
+      moving = false;
+      taa.accumulateIndex = -1;
+      taa.accumulate = accumulate;
+    }, 0);
+  }
+
+  // scene/object motion detection (lightweight signature-based)
+  let lastSceneSig = { posX: 0, posY: 0, posZ: 0, rotX: 0, rotY: 0, rotZ: 0, count: 0, matHash: 0 };
+  function computeSceneSignature() {
+    const sig = { posX: 0, posY: 0, posZ: 0, rotX: 0, rotY: 0, rotZ: 0, count: 0, matHash: 0 };
+    const tmpPos = new v3d.Vector3();
+    const tmpQuat = new v3d.Quaternion();
+    let visited = 0;
+    app.scene.updateMatrixWorld(false);
+    app.scene.traverse(function(obj){
+      if (!obj.visible || !obj.isObject3D) return;
+      if (!obj.isMesh && !obj.isSkinnedMesh) return;
+      obj.getWorldPosition(tmpPos);
+      obj.getWorldQuaternion(tmpQuat);
+      sig.posX += tmpPos.x; sig.posY += tmpPos.y; sig.posZ += tmpPos.z;
+      sig.rotX += tmpQuat.x; sig.rotY += tmpQuat.y; sig.rotZ += tmpQuat.z;
+      sig.count++;
+      if (pauseOnMaterial && obj.material) {
+        // simple rolling integer hash of key material params prone to animation
+        const m = obj.material;
+        let h = 0;
+        h = (h * 31 + (m.opacity !== undefined ? (m.opacity * 1000)|0 : 0))|0;
+        h = (h * 31 + (m.emissiveIntensity !== undefined ? (m.emissiveIntensity * 1000)|0 : 0))|0;
+        h = (h * 31 + (m.wireframe === true ? 1 : 0))|0;
+        if (m.color) { h = (h * 31 + (((m.color.r*255)|0) ^ ((m.color.g*255)|0) ^ ((m.color.b*255)|0)))|0; }
+        if (m.emissive) { h = (h * 31 + (((m.emissive.r*255)|0) ^ ((m.emissive.g*255)|0) ^ ((m.emissive.b*255)|0)))|0; }
+        sig.matHash = (sig.matHash + h)|0;
+      }
+      visited++;
+      if (visited > 256) return; // budget
+    });
+    return sig;
+  }
+
+  function sceneMoved(sigA, sigB) {
+    if (!sigA || !sigB) return false;
+    const dx = sigA.posX - sigB.posX;
+    const dy = sigA.posY - sigB.posY;
+    const dz = sigA.posZ - sigB.posZ;
+    const drx = sigA.rotX - sigB.rotX;
+    const dry = sigA.rotY - sigB.rotY;
+    const drz = sigA.rotZ - sigB.rotZ;
+    const posDelta2 = dx*dx + dy*dy + dz*dz;
+    const rotDelta2 = drx*drx + dry*dry + drz*drz;
+    const matChanged = pauseOnMaterial ? (sigA.matHash !== sigB.matHash) : false;
+    return posDelta2 > 1e-10 || rotDelta2 > 1e-10 || matChanged;
+  }
+
+  function monitorMotion() {
+    const cam = app && app.camera;
+    if (cam) {
+      cam.updateMatrixWorld(false);
+      const pos = cam.getWorldPosition(new v3d.Vector3());
+      const quat = cam.getWorldQuaternion(new v3d.Quaternion());
+      const fov = cam.fov !== undefined ? cam.fov : null;
+
+      const posMoved = pos.distanceToSquared(lastPos) > 1e-12;
+      const angMoved = 1 - Math.abs(quat.dot(lastQuat)) > 1e-8;
+      const fovChanged = (lastFov !== null && fov !== null) ? Math.abs(fov - lastFov) > 1e-6 : false;
+      const camMoved = posMoved || angMoved || fovChanged;
+      if (camMoved) {
+        lastPos.copy(pos);
+        lastQuat.copy(quat);
+        lastFov = fov;
+        beginMove();
+        endMoveSoon();
+      } else if (pauseOnAnim || pauseOnMaterial) {
+        const sig = computeSceneSignature();
+        if (sceneMoved(sig, lastSceneSig)) {
+          lastSceneSig = sig;
+          beginMove();
+          endMoveSoon();
+        } else {
+          lastSceneSig = sig;
+        }
+      }
+    }
+    requestAnimationFrame(monitorMotion);
+  }
+
+  requestAnimationFrame(monitorMotion);
+
+  function resetTAA() { taa.accumulateIndex = -1; }
+  window.addEventListener('resize', () => { beginMove(); resetTAA(); endMoveSoon(); });
+  setTimeout(() => { endMoveSoon(); }, 0);
+})();`;
+}
+</script>
+
+
